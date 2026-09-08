@@ -40,6 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
+from optimizer.assignment_audit import build_assignment_audit, build_engineer_assignment_timelines
 from optimizer.clustering import (
     assign_jobs_to_engineers,
     is_hard_eligible,
@@ -454,6 +455,24 @@ def run_optimizer(payload: dict[str, Any]) -> dict[str, Any]:
             UnassignedJob(job_id=j.job_id, reason="Could not fit in any engineer's schedule")
         )
 
+    unassigned_by_id = {u.job_id: u.reason for u in unassigned}
+    assignment_audit = build_assignment_audit(
+        jobs,
+        engineers,
+        engineer_jobs,
+        unassigned_by_id,
+        location_index,
+        travel_distance_meters,
+        travel_time_seconds,
+        cfg,
+        solve_date,
+        break_duration_min,
+        solver_params,
+    )
+    engineer_assignment_timelines = build_engineer_assignment_timelines(
+        engineers, engineer_jobs, assignment_audit,
+    )
+
     engineer_routes = [routes_map[e.engineer_id] for e in engineers]
 
     assigned_count = sum(len(r.route) for r in engineer_routes)
@@ -479,6 +498,8 @@ def run_optimizer(payload: dict[str, Any]) -> dict[str, Any]:
         summary=summary,
         engineer_routes=engineer_routes,
         unassigned=unassigned,
+        assignment_audit=assignment_audit,
+        engineer_assignment_timelines=engineer_assignment_timelines,
     )
     logger.info(
         "Optimization completed: assigned=%d unassigned=%d elapsed_ms=%.1f",

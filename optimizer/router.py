@@ -363,12 +363,12 @@ def solve_engineer_route_slot_based(
     solve_date: str,
     cfg: Optional["ConstraintConfig"] = None,
 ) -> EngineerRoute:
-    """Slot-based routing: SLA-ordered assignment, one job per slot.
+    """Slot-based routing: one job per slot.
 
-    Sort order for slot placement:
-      1. SLA deadline  (earliest SLA → earliest slot)
-      2. Priority      (P1 before P2 before P3)
-      3. Distance from the current stop (nearest first)
+    Placement rules:
+      - Today-SLA jobs first: tightest SLA → priority → nearest to current stop
+      - Future / missing SLA jobs after that: nearest to current stop → priority
+      - Mixed: finish all today-SLA jobs, then continue from last stop by distance
 
     No OR-Tools, no continuous time, no break node, no duration calculation.
     """
@@ -389,13 +389,24 @@ def solve_engineer_route_slot_based(
 
     slot_labels = engineer.available_slots or []
     depot_idx = location_index[engineer.engineer_id]
+    solve_day = (solve_date or "")[:10]
 
-    def _sla_priority_key(job: Job) -> tuple:
-        return (
-            job.sla_deadline is None,
-            job.sla_deadline or "",
-            _PRIORITY_RANK.get(job.priority, 9),
-        )
+    def _sla_date(job: Job) -> Optional[str]:
+        if not job.sla_deadline:
+            return None
+        return str(job.sla_deadline)[:10]
+
+    def _is_sla_today(job: Job) -> bool:
+        sla_day = _sla_date(job)
+        return bool(solve_day) and sla_day == solve_day
+
+    def _selection_key(job: Job) -> tuple:
+        """Lower is better. Today-SLA before future; only today uses SLA clock."""
+        priority = _PRIORITY_RANK.get(job.priority, 9)
+        if _is_sla_today(job):
+            return (0, job.sla_deadline or "", priority)
+        # Tomorrow+ / no SLA: one bucket; order by distance (priority tiebreak below)
+        return (1,)
 
     def _distance_from(current_idx: int, job: Job) -> float:
         j_idx = location_index.get(job.job_id)
@@ -404,21 +415,23 @@ def solve_engineer_route_slot_based(
             if j_idx is not None else 99999.0
         )
 
-    # SLA and priority always take precedence. When multiple remaining jobs
-    # have the same SLA and priority, choose the one nearest to the engineer's
-    # current position: the base for the first job, then the previous job.
     remaining_jobs = list(jobs)
     sorted_jobs: list[Job] = []
     current_idx = depot_idx
     while remaining_jobs:
-        best_key = min(_sla_priority_key(job) for job in remaining_jobs)
+        best_key = min(_selection_key(job) for job in remaining_jobs)
         candidates = [
             job for job in remaining_jobs
-            if _sla_priority_key(job) == best_key
+            if _selection_key(job) == best_key
         ]
+        # Same tier → nearest to current stop; priority only breaks distance ties
         next_job = min(
             candidates,
-            key=lambda job: (_distance_from(current_idx, job), job.job_id),
+            key=lambda job: (
+                _distance_from(current_idx, job),
+                _PRIORITY_RANK.get(job.priority, 9),
+                job.job_id,
+            ),
         )
         sorted_jobs.append(next_job)
         remaining_jobs.remove(next_job)

@@ -4,6 +4,22 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 
+def normalize_skill_list(raw: Any) -> list[str]:
+    """Accept list or comma-separated string; always return trimmed skill tokens."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(s).strip() for s in raw if s is not None and str(s).strip()]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if "," in text:
+            return [part.strip() for part in text.split(",") if part.strip()]
+        return [text]
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Constraint configuration
 # ---------------------------------------------------------------------------
@@ -169,7 +185,7 @@ class Engineer:
                 end=(bw.get("end") or "13:30"),
             ),
             overtime_allowed=d.get("overtime_allowed", False),
-            skills=d.get("skills", []) or [],
+            skills=normalize_skill_list(d.get("skills")),
             skill_ratings=d.get("skill_ratings", {}) or {},
             max_jobs_per_shift=effective_max,
             workflows=d.get("workflows", []) or [],
@@ -190,6 +206,7 @@ class Job:
     workflow_type: str
     preferred_engineer_id: Optional[str] = None
     location_name: Optional[str] = None  # area e.g. "Hebbal", "ECity", "HSR"
+    customer_address: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Job":
@@ -202,13 +219,14 @@ class Job:
                 lat=float(loc.get("lat") or 0.0),
                 lng=float(loc.get("lng") or 0.0),
             ),
-            required_skills=d.get("required_skills") or [],
+            required_skills=normalize_skill_list(d.get("required_skills")),
             priority=d.get("priority", "P2") or "P2",
             sla_deadline=d.get("sla_deadline") or None,
             estimated_duration_min=int(d.get("estimated_duration_min", 60) or 60),
             workflow_type=d.get("workflow_type", "Breakfix") or "Breakfix",
             preferred_engineer_id=d.get("preferred_engineer_id"),
             location_name=d.get("location_name") or d.get("area"),
+            customer_address=d.get("customer_address") or d.get("address"),
         )
 
 
@@ -272,6 +290,8 @@ class OptimizerOutput:
     summary: SolveSummary
     engineer_routes: list[EngineerRoute]
     unassigned: list[UnassignedJob]
+    assignment_audit: list[dict[str, Any]] = field(default_factory=list)
+    engineer_assignment_timelines: list[dict[str, Any]] = field(default_factory=list)
 
     @staticmethod
     def _stop_dict(s: "RouteStop") -> dict[str, Any]:
@@ -341,4 +361,6 @@ class OptimizerOutput:
                 for r in self.engineer_routes
             ],
             "unassigned": [{"job_id": u.job_id, "reason": u.reason} for u in self.unassigned],
+            "assignment_audit": self.assignment_audit,
+            "engineer_assignment_timelines": self.engineer_assignment_timelines,
         }
