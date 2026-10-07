@@ -798,35 +798,155 @@ def _rebalance_travel(
 # ---------------------------------------------------------------------------
 
 
-def _unassigned_reason(job: Job, engineers: list[Engineer], cfg: Optional[ConstraintConfig]) -> str:
-    """Return a human-readable reason explaining why *job* could not be assigned."""
-    failures = []
+def _unassigned_reason(
+    job: Job,
+    engineers: list[Engineer],
+    engineer_jobs: dict[str, list[Job]],
+    job_eligible: dict[str, list[str]],
+    location_index: dict,
+    travel_distance_meters: np.ndarray,
+    travel_time_seconds: np.ndarray,
+    cfg: Optional[ConstraintConfig],
+    solve_date: str,
+    break_duration_min: int,
+    solver_params: SolverParams,
+) -> str:
+    """Return a specific reason explaining why *job* could not be assigned."""
+    req_skills = job.required_skills or []
+    skill_label = ", ".join(req_skills) if req_skills else "(none)"
+    workflow = job.workflow_type or "(none)"
+    location = getattr(job, "location_name", None) or "(none)"
 
-    # Identify which HARD constraints block ALL engineers
-    if cfg is None or cfg.skill_match.is_hard:
-        if not any(_engineer_has_all_skills(e, job.required_skills) for e in engineers):
-            failures.append(f"no engineer has required skill(s) [{', '.join(job.required_skills)}]")
+    # Not assignable at all — hard constraint blocks every engineer
+    if job.job_id not in job_eligible:
+        failures: list[str] = []
 
-    if cfg is None or cfg.workflow.is_hard:
-        if not any(_engineer_matches_workflow(e, job.workflow_type) for e in engineers):
-            failures.append(f"no engineer supports workflow [{job.workflow_type}]")
+        if cfg is None or cfg.skill_match.is_hard:
+            skilled = [e.engineer_id for e in engineers if _engineer_has_all_skills(e, req_skills)]
+            if not skilled:
+                failures.append(f"no engineer has required skill(s): {skill_label}")
 
-    if cfg is not None and cfg.worklocation.is_hard:
-        loc = getattr(job, "location_name", None)
-        if loc and not any(_engineer_matches_location(e, loc) for e in engineers):
-            failures.append(f"no engineer covers location [{loc}]")
+        if cfg is None or cfg.workflow.is_hard:
+            workflow_ok = [e.engineer_id for e in engineers if _engineer_matches_workflow(e, workflow)]
+            if not workflow_ok:
+                failures.append(f"no engineer supports workflow: {workflow}")
 
-    if failures:
-        return "HARD constraint(s) failed: " + "; ".join(failures)
+        if cfg is not None and cfg.worklocation.is_hard and location not in ("(none)", ""):
+            loc_ok = [e.engineer_id for e in engineers if _engineer_matches_location(e, location)]
+            if not loc_ok:
+                failures.append(f"no engineer covers work location: {location}")
 
-    # Hard constraints pass for some engineer — capacity must be exhausted
-    has_capable = any(_is_skill_workflow_eligible(e, job, cfg) for e in engineers)
-    if not has_capable:
+        if failures:
+            return (
+                "Not assigned — no engineer is available with the required skills, "
+                "workflow, or work location for this ticket."
+            )
         return (
-            f"No eligible engineer -- required skill(s): {', '.join(job.required_skills)}, "
-            f"workflow: {job.workflow_type}"
+            "Not assigned — no engineer is available with the required skills, "
+            "workflow, or work location for this ticket."
         )
-    return "No engineer with remaining capacity after all passes"
+
+    eligible = [e for e in engineers if e.engineer_id in job_eligible.get(job.job_id, [])]
+    if not eligible:
+        return (
+            "Not assigned — no engineer is available with the required skills, "
+            "workflow, or work location for this ticket."
+        )
+
+    at_capacity: list[str] = []
+    schedule_blocked: list[str] = []
+    spread_blocked: list[str] = []
+    has_open_slot = False
+
+    for eng in eligible:
+        current = engineer_jobs.get(eng.engineer_id, [])
+        cap = eng.max_jobs_per_shift
+        slots = eng.available_slots or []
+        slot_cap = len(slots) if eng.slot_based and slots else cap
+        effective_cap = min(cap, slot_cap) if slot_cap else cap
+        used = len(current)
+
+        if used >= effective_cap:
+            at_capacity.append(f"{eng.engineer_id} ({used}/{effective_cap} jobs)")
+            continue
+
+        has_open_slot = True
+
+        if solve_date:
+            if not _passes_hard_operational(
+                eng, job, current, location_index,
+                travel_distance_meters, travel_time_seconds, cfg,
+                solve_date, break_duration_min, solver_params,
+            ):
+                _ok, job_end, sla_limit, shift_cap = passes_shift_and_sla_after_travel(
+                    eng, job, current, location_index, travel_distance_meters,
+                    solve_date, break_duration_min, solver_params.travel_speed_kmph, cfg,
+                )
+                if job_end > shift_cap:
+                    schedule_blocked.append(
+                        f"{eng.engineer_id}: job would end after shift/overtime window"
+                    )
+                elif job_end > sla_limit:
+                    schedule_blocked.append(
+                        f"{eng.engineer_id}: SLA deadline not met after travel and service time"
+                    )
+                elif eng.slot_based and slots and used >= len(slots):
+                    schedule_blocked.append(f"{eng.engineer_id}: no available appointment slot")
+                else:
+                    schedule_blocked.append(
+                        f"{eng.engineer_id}: schedule constraint (shift/SLA/slot) not satisfied"
+                    )
+                continue
+
+        if not _can_add_job(
+            eng, current, job, location_index, travel_distance_meters,
+            travel_time_seconds, cfg, solve_date, break_duration_min, solver_params,
+        ):
+            spread = _compute_spread_km(
+                eng.engineer_id, current + [job], location_index, travel_distance_meters,
+            )
+            dyn_limit = _spread_to_dynamic_limit(spread)
+            spread_blocked.append(
+                f"{eng.engineer_id}: route spread {spread:.1f} km exceeds job limit ({dyn_limit})"
+            )
+
+    if at_capacity and not has_open_slot:
+        return (
+            "Not assigned — all eligible engineers already have the maximum number "
+            "of jobs scheduled for today."
+        )
+
+    if schedule_blocked and not has_open_slot:
+        return (
+            "Not assigned — travel and service time would exceed the engineer shift "
+            "or SLA deadline for this ticket."
+        )
+
+    if spread_blocked and not schedule_blocked:
+        return (
+            "Not assigned — this job is too far from other jobs on the engineer routes. "
+            "Assigning it would require too much travel and the work may not be "
+            "completed within the shift."
+        )
+
+    parts: list[str] = []
+    if at_capacity:
+        parts.append("engineers at full capacity")
+    if schedule_blocked:
+        parts.append("shift or SLA limits")
+    if spread_blocked:
+        parts.append("jobs too far apart on the route")
+    if parts:
+        return (
+            "Not assigned — remaining engineers could not take this job due to "
+            + ", ".join(parts)
+            + ". Too much travel or not enough time left in the shift."
+        )
+
+    return (
+        "Not assigned — higher priority or nearer jobs were scheduled first; "
+        "no feasible slot remained for this ticket."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -934,7 +1054,11 @@ def assign_jobs_to_engineers(
     for j in jobs:
         if j.job_id in assigned_ids:
             continue
-        reason = _unassigned_reason(j, engineers, cfg)
+        reason = _unassigned_reason(
+            j, engineers, engineer_jobs, job_eligible, location_index,
+            travel_distance_meters, travel_time_seconds, cfg, sd,
+            break_duration_min, sp,
+        )
         unassigned.append(UnassignedJob(job_id=j.job_id, reason=reason))
 
     return engineer_jobs, unassigned
