@@ -53,42 +53,14 @@ pip install -r requirements.txt
    sudo ufw reload
    ```
 
-6. **Mappls** (optional): distance matrix uses `optimizer/config.py` (`MAPPLS_ACCESS_TOKEN`). The static key must be IP-whitelisted for the server; otherwise the API falls back to haversine distance.
+6. **Google Maps** (optional): distance matrix uses `optimizer/config.py` (`GOOGLE_MAPS_API_KEY`). Prefer setting the key via environment; otherwise the API falls back to haversine distance.
 
-## Run the API and UI
+## Run the API
 
-**1. Start the API** (terminal 1):
 ```bash
 # From project root (parent of optimizer/)
 uvicorn optimizer.main:app --reload --host 0.0.0.0 --port 8000
 ```
-
-**2. Start the UI on port 4200** (terminal 2) — required if your Google Maps API key is restricted to `localhost:4200`:
-
-**Option A – Node.js**  
-```bash
-cd frontend
-npm start
-```
-(Or from project root: `npx serve frontend -p 4200`.)
-
-**Option B – Python**  
-```bash
-cd frontend
-python -m http.server 4200
-```
-
-**3. Open the app** at **http://localhost:4200**.  
-The UI will call the API at `http://localhost:8000`. Do **not** open the app from port 8000 if your Maps key only allows 4200 — the map will not load.
-
----
-
-The UI includes:
-- **Map** – Google Map with one color per engineer route (depot → job stops).
-- **Engineer cards** – Utilization bar, shift, base, timeline (depot start → jobs with travel time/distance, priority, SLA ok/risk, duration, break).
-- **Unassigned jobs** – List with reasons.
-
-Use **Load sample payload** → **Run optimization** to run the solver and render the result, or **Paste result & render** to display existing output JSON.
 
 ## Sample payload
 
@@ -103,8 +75,6 @@ Use **`sample_payload.json`** in the project root for a full example with:
 - **Hard checks** (in order): skill → workflow → work location → **slot available** → **max ticket** → **travel time** `(distance_km / travel_speed_kmph) × 60` → **arrival / job_start / job_end** → **shift end** → **SLA** (if hard) → **overtime** (via shift window). SLA is evaluated only after travel and slot timing.
 - **Soft score** (start 0; lower is better) + distance + travel minutes: closer base / same cluster / less travel (−5 each), far travel (+10), overtime used (+20), cluster break (+10), lower rating (+5). Optional: **`travel_speed_kmph`**, **`cluster_radius_km`**, **`preferred_override_gap`** (preferred engineer tie-break).
 
-**From the UI:** Click **Load sample payload** then **Run optimization**.
-
 **cURL:**
 ```bash
 curl -X POST http://localhost:8000/optimize \
@@ -112,12 +82,10 @@ curl -X POST http://localhost:8000/optimize \
   -d @sample_payload.json
 ```
 
-(Or paste the contents of `sample_payload.json` into the UI textarea.)
-
 ## Project structure
 
 - `optimizer/main.py` – Entry point, FastAPI `POST /optimize`, orchestration
-- `optimizer/travel_matrix.py` – Mappls Distance Matrix API + haversine fallback
+- `optimizer/travel_matrix.py` – Google Distance Matrix API + haversine fallback
 - `optimizer/clustering.py` – Skill filter, K-Means, Hungarian engineer–cluster assignment
 - `optimizer/router.py` – OR-Tools CVRPTW (time windows, break node, SLA, priorities)
 - `optimizer/models.py` – Dataclasses for Engineer, Job, routes, output
@@ -125,7 +93,7 @@ curl -X POST http://localhost:8000/optimize \
 
 ## Behaviour
 
-1. **Travel matrix**: All engineer bases + job locations; Mappls driving distance matrix (longitude, latitude); fallback to haversine if the API fails. Haversine leg times enforce **≥ 60 s** when distance &gt; 0.
+1. **Travel matrix**: All engineer bases + job locations; Google Distance Matrix API; fallback to haversine if the API fails. Haversine leg times enforce **≥ 60 s** when distance &gt; 0.
 2. **Assignment**: Config-driven hard filters, then **soft score + travel km**; **`preferred_engineer_id`** wins unless another engineer is better by `preferred_override_gap` points.
 3. **Routing**: One CVRPTW per engineer (or slot-based ordering): depot = base, jobs + mandatory break (13:00–13:30) when not slot mode; SLA windows from `config`; slot mode **utilization** = assigned jobs / total slots × 100%.
 4. **Output**: JSON with `summary`, `engineer_routes`, and `unassigned` as in the spec.
