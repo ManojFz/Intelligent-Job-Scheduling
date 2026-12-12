@@ -1,7 +1,17 @@
 """Data models for the route optimization system."""
 
+from __future__ import annotations
+
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+# Canonical labels: WO Priority 1 (highest) … WO Priority 7 (lowest)
+WO_PRIORITY_LABELS: tuple[str, ...] = tuple(f"WO Priority {i}" for i in range(1, 8))
+
+_WO_PRIORITY_RE = re.compile(r"(?i)(?:wo\s+)?priority\s*([1-7])")
+_P_CODE_RE = re.compile(r"(?i)^p\s*([1-7])$")
+_BARE_NUM_RE = re.compile(r"^([1-7])$")
 
 
 def normalize_skill_list(raw: Any) -> list[str]:
@@ -18,6 +28,43 @@ def normalize_skill_list(raw: Any) -> list[str]:
             return [part.strip() for part in text.split(",") if part.strip()]
         return [text]
     return []
+
+
+def normalize_wo_priority(raw: Any) -> str:
+    """Normalize ticket priority to ``WO Priority N`` (N=1..7).
+
+    Accepts ``WO Priority 1``, ``wo priority 2``, ``Priority 3``, ``P4``, ``5``.
+    Unknown / blank → ``WO Priority 7`` (lowest precedence).
+    """
+    if raw is None:
+        return "WO Priority 7"
+    text = str(raw).strip()
+    if not text:
+        return "WO Priority 7"
+    m = _WO_PRIORITY_RE.search(text)
+    if m:
+        return f"WO Priority {m.group(1)}"
+    m = _P_CODE_RE.match(text)
+    if m:
+        return f"WO Priority {m.group(1)}"
+    m = _BARE_NUM_RE.match(text)
+    if m:
+        return f"WO Priority {m.group(1)}"
+    return "WO Priority 7"
+
+
+def priority_rank(priority: Any) -> int:
+    """Lower rank = higher precedence. WO Priority 1 → 0 … WO Priority 7 → 6."""
+    label = normalize_wo_priority(priority)
+    try:
+        return int(label.rsplit(" ", 1)[-1]) - 1
+    except (TypeError, ValueError):
+        return 6
+
+
+def is_highest_priority(priority: Any) -> bool:
+    """True for WO Priority 1 (highest precedence)."""
+    return normalize_wo_priority(priority) == "WO Priority 1"
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +247,7 @@ class Job:
     job_id: str
     location: Location
     required_skills: list[str]
-    priority: str  # P1, P2, P3
+    priority: str  # WO Priority 1 (highest) … WO Priority 7 (lowest)
     sla_deadline: Optional[str]  # ISO datetime; None means no SLA deadline
     estimated_duration_min: int
     workflow_type: str
@@ -220,7 +267,7 @@ class Job:
                 lng=float(loc.get("lng") or 0.0),
             ),
             required_skills=normalize_skill_list(d.get("required_skills")),
-            priority=d.get("priority", "P2") or "P2",
+            priority=normalize_wo_priority(d.get("priority")),
             sla_deadline=d.get("sla_deadline") or None,
             estimated_duration_min=int(d.get("estimated_duration_min", 60) or 60),
             workflow_type=d.get("workflow_type", "Breakfix") or "Breakfix",

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 # Route Optimization API - Entry point
 #
 # Sample curl command:
@@ -19,7 +21,7 @@
 #         "job_id": "JOB2024001",
 #         "location": {"lat": 12.9850, "lng": 77.6100},
 #         "required_skills": ["fiber"],
-#         "priority": "P1",
+#         "priority": "WO Priority 1",
 #         "sla_deadline": "2026-03-16T14:00:00",
 #         "estimated_duration_min": 90,
 #         "workflow_type": "Breakfix",
@@ -59,6 +61,7 @@ from optimizer.models import (
     SolverParams,
     SolveSummary,
     UnassignedJob,
+    priority_rank,
 )
 from optimizer.router import (
     solve_engineer_route,
@@ -214,7 +217,7 @@ def _empty_route(engineer: Engineer, cluster_id: str) -> EngineerRoute:
     )
 
 
-_PRIORITY_ORDER = {"P1": 0, "P2": 1, "P3": 2}
+# Lower rank = higher precedence (WO Priority 1 → 0 … WO Priority 7 → 6)
 MAX_SOLVE_PASSES = 3
 
 
@@ -297,7 +300,18 @@ def run_optimizer(payload: dict[str, Any]) -> dict[str, Any]:
     engineers, jobs, break_duration_min, cfg, solver_params = _parse_payload(payload)
     if not engineers:
         raise ValueError("At least one engineer required")
-    total_jobs = len(jobs)
+
+    # Tickets without a required skill are ignored (not allocated).
+    ignored_no_skill = [j for j in jobs if not (j.required_skills or [])]
+    jobs = [j for j in jobs if j.required_skills]
+    if ignored_no_skill:
+        logger.info(
+            "Ignoring %d ticket(s) with no required skill: %s",
+            len(ignored_no_skill),
+            [j.job_id for j in ignored_no_skill],
+        )
+
+    total_jobs = len(jobs) + len(ignored_no_skill)
 
     logger.info("Building travel matrix for %d locations", len(engineers) + len(jobs))
     locations, location_index = _build_location_list_and_index(engineers, jobs)
@@ -319,10 +333,15 @@ def run_optimizer(payload: dict[str, Any]) -> dict[str, Any]:
         break_duration_min=break_duration_min,
         solver_params=solver_params,
     )
+    clustering_unassigned = list(clustering_unassigned) + [
+        UnassignedJob(job_id=j.job_id, reason="Ignored — ticket has no required skill")
+        for j in ignored_no_skill
+    ]
     logger.info(
-        "Assignment complete: assigned=%d initially_unassigned=%d",
+        "Assignment complete: assigned=%d initially_unassigned=%d ignored_no_skill=%d",
         sum(len(assigned) for assigned in engineer_jobs.values()),
         len(clustering_unassigned),
+        len(ignored_no_skill),
     )
 
     # ------------------------------------------------------------------
@@ -348,7 +367,7 @@ def run_optimizer(payload: dict[str, Any]) -> dict[str, Any]:
         use_relaxed = _pass >= 1
         route_dropped.sort(
             key=lambda j: (
-                _PRIORITY_ORDER.get(j.priority, 3),
+                priority_rank(j.priority),
                 j.sla_deadline is None,
                 j.sla_deadline or "",
             )

@@ -18,6 +18,7 @@ from optimizer.clustering import (
     _travel_leg_km,
     is_hard_eligible,
 )
+from optimizer.config import SPREAD_ENABLED
 from optimizer.models import ConstraintConfig, Engineer, Job, SolverParams
 from optimizer.scoring import compute_soft_score
 from optimizer.time_utils import passes_shift_and_sla_after_travel, travel_time_minutes_spec
@@ -180,20 +181,21 @@ def _evaluate_engineer(
         return ev
 
     proposed = current_before + [job]
-    spread_km = _compute_spread_km(
-        eng.engineer_id, proposed, location_index, travel_distance_meters,
-    )
-    spread_limit = _spread_to_dynamic_limit(spread_km)
-    ev["route_spread_km"] = round(spread_km, 1)
-    ev["route_spread_limit_km"] = spread_limit
-
-    if len(proposed) > min(eng.max_jobs_per_shift, spread_limit):
-        ev["outcome"] = "rejected"
-        ev["reason"] = (
-            f"Rejected — this job is too far from other jobs on the route "
-            f"({spread_km:.1f} km spread). Too much travel to fit in the shift."
+    if SPREAD_ENABLED:
+        spread_km = _compute_spread_km(
+            eng.engineer_id, proposed, location_index, travel_distance_meters,
         )
-        return ev
+        spread_limit = _spread_to_dynamic_limit(spread_km)
+        ev["route_spread_km"] = round(spread_km, 1)
+        ev["route_spread_limit_km"] = spread_limit
+
+        if len(proposed) > min(eng.max_jobs_per_shift, spread_limit):
+            ev["outcome"] = "rejected"
+            ev["reason"] = (
+                f"Rejected — this job is too far from other jobs on the route "
+                f"({spread_km:.1f} km spread). Too much travel to fit in the shift."
+            )
+            return ev
 
     if not _can_add_job(
         eng, current_before, job, location_index, travel_distance_meters,

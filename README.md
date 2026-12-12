@@ -53,7 +53,7 @@ pip install -r requirements.txt
    sudo ufw reload
    ```
 
-6. **Google Maps** (optional): distance matrix uses `optimizer/config.py` (`GOOGLE_MAPS_API_KEY`). If the key is restricted by HTTP referrer, set a server key or IP restriction for production; otherwise the API falls back to haversine distance.
+6. **Mappls** (optional): distance matrix uses `optimizer/config.py` (`MAPPLS_ACCESS_TOKEN`). The static key must be IP-whitelisted for the server; otherwise the API falls back to haversine distance.
 
 ## Run the API and UI
 
@@ -117,7 +117,7 @@ curl -X POST http://localhost:8000/optimize \
 ## Project structure
 
 - `optimizer/main.py` – Entry point, FastAPI `POST /optimize`, orchestration
-- `optimizer/travel_matrix.py` – Google Distance Matrix API (10×10 batching) + haversine fallback
+- `optimizer/travel_matrix.py` – Mappls Distance Matrix API + haversine fallback
 - `optimizer/clustering.py` – Skill filter, K-Means, Hungarian engineer–cluster assignment
 - `optimizer/router.py` – OR-Tools CVRPTW (time windows, break node, SLA, priorities)
 - `optimizer/models.py` – Dataclasses for Engineer, Job, routes, output
@@ -125,7 +125,7 @@ curl -X POST http://localhost:8000/optimize \
 
 ## Behaviour
 
-1. **Travel matrix**: All engineer bases + job locations; Google API with `departure_time` 09:00 IST, `traffic_model=best_guess`; fallback to haversine if the API fails. Haversine leg times enforce **≥ 60 s** when distance &gt; 0.
+1. **Travel matrix**: All engineer bases + job locations; Mappls driving distance matrix (longitude, latitude); fallback to haversine if the API fails. Haversine leg times enforce **≥ 60 s** when distance &gt; 0.
 2. **Assignment**: Config-driven hard filters, then **soft score + travel km**; **`preferred_engineer_id`** wins unless another engineer is better by `preferred_override_gap` points.
 3. **Routing**: One CVRPTW per engineer (or slot-based ordering): depot = base, jobs + mandatory break (13:00–13:30) when not slot mode; SLA windows from `config`; slot mode **utilization** = assigned jobs / total slots × 100%.
 4. **Output**: JSON with `summary`, `engineer_routes`, and `unassigned` as in the spec.

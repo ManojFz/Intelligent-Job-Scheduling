@@ -2,10 +2,12 @@
 
 Key fixes over original:
 - Distance is used in the arc-cost evaluator (time + km).
-- P2/P3 time windows widened to shift end so jobs are not dropped prematurely.
+- Lower WO priorities: time windows widened to shift end so jobs are not dropped prematurely.
 - travel_km correctly computed before updating prev_node.
 - Disjunction penalty raised to strongly prefer assignment over dropping.
 """
+
+from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
@@ -27,7 +29,15 @@ from optimizer.config import (
     SHIFT_START_MINUTES,
     SOLVER_TIME_LIMIT_SECONDS,
 )
-from optimizer.models import ConstraintConfig, Engineer, EngineerRoute, Job, RouteStop
+from optimizer.models import (
+    ConstraintConfig,
+    Engineer,
+    EngineerRoute,
+    Job,
+    RouteStop,
+    is_highest_priority,
+    priority_rank,
+)
 
 
 def _sla_deadline_to_minutes(sla_iso: Optional[str], solve_date: str) -> Optional[int]:
@@ -55,11 +65,11 @@ def _job_late_window_minutes(
     """Late end of the time window in minutes from shift start.
 
     Priority constraint (Hard):
-      P1: hard cap at P1_MAX_START_MINUTES (must start within 2 h).
-      When priority is not Hard, P1 is treated like P2/P3.
+      WO Priority 1: hard cap at P1_MAX_START_MINUTES (must start within 2 h).
+      When priority is not Hard, WO Priority 1 is treated like lower priorities.
 
     SLA constraint:
-      Hard → use SLA deadline strictly for P2/P3 (no widening beyond deadline).
+      Hard → use SLA deadline strictly for lower priorities (no widening beyond deadline).
       Soft / Disabled → widen window to shift_end_min so the solver does not
                         drop jobs prematurely; SLA compliance tracked separately.
     """
@@ -68,12 +78,16 @@ def _job_late_window_minutes(
 
     base_min = _sla_deadline_to_minutes(job.sla_deadline, solve_date)
 
-    # An absent SLA does not constrain routing. A hard P1 constraint still
-    # applies because it is a priority rule, independent of the SLA field.
+    # An absent SLA does not constrain routing. A hard WO Priority 1 constraint
+    # still applies because it is a priority rule, independent of the SLA field.
     if base_min is None:
-        return P1_MAX_START_MINUTES if job.priority == "P1" and priority_hard else shift_end_min
+        return (
+            P1_MAX_START_MINUTES
+            if is_highest_priority(job.priority) and priority_hard
+            else shift_end_min
+        )
 
-    if job.priority == "P1" and priority_hard:
+    if is_highest_priority(job.priority) and priority_hard:
         return min(base_min, P1_MAX_START_MINUTES)
 
     if sla_hard:
@@ -351,9 +365,6 @@ def _slot_end_minutes(slot_label: str) -> Optional[int]:
         return None
 
 
-_PRIORITY_RANK = {"P1": 0, "P2": 1, "P3": 2}
-
-
 def solve_engineer_route_slot_based(
     engineer: Engineer,
     jobs: list[Job],
@@ -402,9 +413,9 @@ def solve_engineer_route_slot_based(
 
     def _selection_key(job: Job) -> tuple:
         """Lower is better. Today-SLA before future; only today uses SLA clock."""
-        priority = _PRIORITY_RANK.get(job.priority, 9)
+        rank = priority_rank(job.priority)
         if _is_sla_today(job):
-            return (0, job.sla_deadline or "", priority)
+            return (0, job.sla_deadline or "", rank)
         # Tomorrow+ / no SLA: one bucket; order by distance (priority tiebreak below)
         return (1,)
 
@@ -429,7 +440,7 @@ def solve_engineer_route_slot_based(
             candidates,
             key=lambda job: (
                 _distance_from(current_idx, job),
-                _PRIORITY_RANK.get(job.priority, 9),
+                priority_rank(job.priority),
                 job.job_id,
             ),
         )
@@ -517,7 +528,7 @@ def solve_engineer_route_relaxed_p3(
     time_limit_seconds: int = SOLVER_TIME_LIMIT_SECONDS,
     cfg: Optional["ConstraintConfig"] = None,
 ) -> Optional[EngineerRoute]:
-    """Retry with P2/P3 time windows extended to overtime."""
+    """Retry with lower-priority time windows extended to overtime."""
     return solve_engineer_route(
         engineer,
         jobs,

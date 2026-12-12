@@ -3,7 +3,7 @@
 Assignment strategy
 -------------------
 1. Config-driven hard/soft constraint evaluation
-2. Nearest-first per priority (P1 → P2 → P3), round-robin across engineers
+2. Nearest-first per priority (WO Priority 1 → 7), round-robin across engineers
 3. Hungarian batch for remaining jobs  (spread-validated after)
 4. Greedy fill with spread check
 5. Rebalance to cut travel  (spread-aware)
@@ -24,11 +24,14 @@ Each engineer's actual job count is limited by::
 
     effective_capacity = min(slot_count, spread_limit, max_jobs_per_shift)
 
-*slot_count* comes from ``availableSlots`` / ``slots`` in the payload,
-*max_jobs_per_shift* from the engineer definition, and *spread_limit* is
-recalculated after every assignment from the maximum pairwise distance
-among all jobs (+ base) assigned to the engineer.
+*slot_count* comes from ``availableSlots`` / ``slots`` in the payload
+and already caps ``max_jobs_per_shift`` at parse time.
+*spread_limit* is recalculated after every assignment from the maximum
+pairwise distance among all jobs (+ base) when ``SPREAD_ENABLED`` is True;
+when False, spread does not constrain capacity.
 """
+
+from __future__ import annotations
 
 import math
 from datetime import datetime
@@ -41,10 +44,19 @@ from optimizer.config import (
     INELIGIBLE_CLUSTER_COST,
     SPREAD_DEFAULT_LIMIT,
     SPREAD_DEFAULT_LIMIT_RELAXED,
+    SPREAD_ENABLED,
     SPREAD_THRESHOLDS,
     SPREAD_THRESHOLDS_RELAXED,
 )
-from optimizer.models import ConstraintConfig, Engineer, Job, SolverParams, UnassignedJob
+from optimizer.models import (
+    WO_PRIORITY_LABELS,
+    ConstraintConfig,
+    Engineer,
+    Job,
+    SolverParams,
+    UnassignedJob,
+    priority_rank,
+)
 from optimizer.scoring import (
     choose_engineer_with_preference,
     compute_soft_score,
@@ -265,6 +277,8 @@ def _compute_spread_km(
 
 
 def _spread_to_dynamic_limit(spread_km: float) -> int:
+    if not SPREAD_ENABLED:
+        return 9999
     for threshold_km, limit in SPREAD_THRESHOLDS:
         if spread_km <= threshold_km:
             return limit
@@ -283,7 +297,7 @@ def _can_add_job(
     break_duration_min: int = 15,
     solver_params: Optional[SolverParams] = None,
 ) -> bool:
-    """Ticket + spread + operational hard checks (SLA after travel, slot, overtime)."""
+    """Ticket + optional spread + operational hard checks (SLA after travel, slot, overtime)."""
     sp = solver_params or SolverParams()
     if solve_date and not _passes_hard_operational(
         eng, candidate, current_jobs, location_index,
@@ -293,13 +307,15 @@ def _can_add_job(
         return False
 
     proposed_count = len(current_jobs) + 1
+    ticket_cap = eng.max_jobs_per_shift if (cfg is None or cfg.max_ticket_per_day.enabled) else 9999
+
+    if not SPREAD_ENABLED:
+        return proposed_count <= ticket_cap
 
     spread = _compute_spread_km(
         eng.engineer_id, current_jobs + [candidate], location_index, travel_distance_meters,
     )
     dyn_limit = _spread_to_dynamic_limit(spread)
-
-    ticket_cap = eng.max_jobs_per_shift if (cfg is None or cfg.max_ticket_per_day.enabled) else 9999
     return proposed_count <= min(ticket_cap, dyn_limit)
 
 
@@ -309,6 +325,8 @@ def _can_add_job(
 
 
 def _spread_to_dynamic_limit_relaxed(spread_km: float) -> int:
+    if not SPREAD_ENABLED:
+        return 9999
     for threshold_km, limit in SPREAD_THRESHOLDS_RELAXED:
         if spread_km <= threshold_km:
             return limit
@@ -348,6 +366,9 @@ def _can_add_job_relaxed(
         effective_max_jobs=ticket_cap,
     ):
         return False
+
+    if not SPREAD_ENABLED:
+        return True
 
     spread = _compute_spread_km(
         eng.engineer_id, current_jobs + [candidate], location_index, travel_distance_meters,
@@ -549,6 +570,8 @@ def _validate_spread(
     travel_distance_meters: np.ndarray,
 ):
     """Trim jobs from over-capacity engineers (farthest first)."""
+    if not SPREAD_ENABLED:
+        return
     for eng in engineers:
         eid = eng.engineer_id
         jobs_list = engineer_jobs[eid]
@@ -596,7 +619,11 @@ def _greedy_pass(
     sp = solver_params or SolverParams()
     pending = sorted(
         [j for j in jobs_pool if j.job_id not in assigned_job_ids],
-        key=lambda j: (j.sla_deadline is None, j.sla_deadline or ""),
+        key=lambda j: (
+            priority_rank(j.priority),
+            j.sla_deadline is None,
+            j.sla_deadline or "",
+        ),
     )
     for job in pending:
         eligible_ids = job_eligible_map.get(job.job_id, [])
@@ -652,7 +679,11 @@ def _relaxed_greedy_pass(
     sp = solver_params or SolverParams()
     pending = sorted(
         [j for j in jobs_pool if j.job_id not in assigned_job_ids],
-        key=lambda j: (j.sla_deadline is None, j.sla_deadline or ""),
+        key=lambda j: (
+            priority_rank(j.priority),
+            j.sla_deadline is None,
+            j.sla_deadline or "",
+        ),
     )
     for job in pending:
         scored: list[tuple[str, float]] = []
@@ -780,11 +811,12 @@ def _rebalance_travel(
                         eng2 = engineer_map[eng2_id]
                         new1 = [jj for jj in jobs1 if jj is not job1] + [job2]
                         new2 = [jj for jj in jobs2 if jj is not job2] + [job1]
-                        sp1 = _compute_spread_km(eng1_id, new1, location_index, travel_distance_meters)
-                        sp2 = _compute_spread_km(eng2_id, new2, location_index, travel_distance_meters)
-                        if (len(new1) > min(eng1.max_jobs_per_shift, _spread_to_dynamic_limit(sp1))
-                                or len(new2) > min(eng2.max_jobs_per_shift, _spread_to_dynamic_limit(sp2))):
-                            continue
+                        if SPREAD_ENABLED:
+                            sp1 = _compute_spread_km(eng1_id, new1, location_index, travel_distance_meters)
+                            sp2 = _compute_spread_km(eng2_id, new2, location_index, travel_distance_meters)
+                            if (len(new1) > min(eng1.max_jobs_per_shift, _spread_to_dynamic_limit(sp1))
+                                    or len(new2) > min(eng2.max_jobs_per_shift, _spread_to_dynamic_limit(sp2))):
+                                continue
                         old = _pair_cost(eng1_id, eng2_id)
                         jobs1[j1i], jobs2[j2i] = job2, job1
                         if _pair_cost(eng1_id, eng2_id) < old - 0.1:
@@ -902,13 +934,18 @@ def _unassigned_reason(
             eng, current, job, location_index, travel_distance_meters,
             travel_time_seconds, cfg, solve_date, break_duration_min, solver_params,
         ):
-            spread = _compute_spread_km(
-                eng.engineer_id, current + [job], location_index, travel_distance_meters,
-            )
-            dyn_limit = _spread_to_dynamic_limit(spread)
-            spread_blocked.append(
-                f"{eng.engineer_id}: route spread {spread:.1f} km exceeds job limit ({dyn_limit})"
-            )
+            if SPREAD_ENABLED:
+                spread = _compute_spread_km(
+                    eng.engineer_id, current + [job], location_index, travel_distance_meters,
+                )
+                dyn_limit = _spread_to_dynamic_limit(spread)
+                spread_blocked.append(
+                    f"{eng.engineer_id}: route spread {spread:.1f} km exceeds job limit ({dyn_limit})"
+                )
+            else:
+                schedule_blocked.append(
+                    f"{eng.engineer_id}: capacity or schedule constraint not satisfied"
+                )
 
     if at_capacity and not has_open_slot:
         return (
@@ -986,10 +1023,10 @@ def assign_jobs_to_engineers(
     engineer_jobs: dict[str, list[Job]] = {e.engineer_id: [] for e in engineers}
     assigned_ids: set[str] = set()
 
-    # Passes 1-3: nearest-first per priority (round-robin)
+    # Passes 1-7: nearest-first per WO Priority (round-robin); 1 highest → 7 lowest
     use_priority_passes = (cfg is None or cfg.priority.is_hard)
     if use_priority_passes:
-        for priority in ("P1", "P2", "P3"):
+        for priority in WO_PRIORITY_LABELS:
             _nearest_first_pass(
                 priority, engineers, engineer_jobs, assigned_ids, assignable,
                 job_eligible, location_index, travel_distance_meters, travel_time_seconds,

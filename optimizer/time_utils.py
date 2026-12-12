@@ -4,6 +4,8 @@ Hard-check order (after skill / workflow / work location):
   shift time window → slot → max ticket → travel time → SLA → overtime
 """
 
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Optional, Tuple
 

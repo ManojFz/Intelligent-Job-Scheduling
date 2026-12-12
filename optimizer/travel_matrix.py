@@ -1,8 +1,9 @@
-"""Travel time matrix via Google Maps Distance Matrix API with haversine fallback."""
+"""Travel time matrix via Google Distance Matrix, with haversine fallback."""
+
+from __future__ import annotations
 
 import logging
 import math
-import time
 from typing import Optional
 
 import numpy as np
@@ -13,7 +14,6 @@ from optimizer.config import (
     GOOGLE_MAPS_API_KEY,
     MAX_DESTINATIONS_PER_REQUEST,
     MAX_ORIGINS_PER_REQUEST,
-    IST_UTC_OFFSET_SECONDS,
 )
 from optimizer.models import Location
 
@@ -52,7 +52,6 @@ def build_matrix_haversine(locations: list[Location]) -> tuple[np.ndarray, np.nd
     """
     Build travel time (seconds) and distance (meters) matrices using haversine.
     Returns (time_matrix_seconds, distance_matrix_meters).
-    Distance in meters for consistency with API (we'll convert to km in output).
     """
     n = len(locations)
     time_mat = np.zeros((n, n), dtype=np.int64)
@@ -65,7 +64,7 @@ def build_matrix_haversine(locations: list[Location]) -> tuple[np.ndarray, np.nd
                 locations[i].lat, locations[i].lng,
                 locations[j].lat, locations[j].lng,
             )
-            dist_mat[i, j] = km * 1000  # meters
+            dist_mat[i, j] = km * 1000
             time_mat[i, j] = haversine_time_seconds(
                 locations[i].lat, locations[i].lng,
                 locations[j].lat, locations[j].lng,
@@ -73,13 +72,85 @@ def build_matrix_haversine(locations: list[Location]) -> tuple[np.ndarray, np.nd
     return time_mat, dist_mat
 
 
-def _unix_timestamp_9am_ist(date_str: str) -> int:
-    """Return Unix timestamp for 09:00 on the given date (YYYY-MM-DD) in IST (UTC)."""
-    from datetime import datetime, timezone, timedelta
-    # 09:00 IST = 03:30 UTC (IST = UTC+5:30)
-    ist = timezone(timedelta(hours=5, minutes=30))
-    dt = datetime.strptime(date_str + " 09:00:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=ist)
-    return int(dt.timestamp())
+def _fill_cell_haversine(
+    locations: list[Location],
+    time_mat: np.ndarray,
+    dist_mat: np.ndarray,
+    origin_idx: int,
+    dest_idx: int,
+) -> None:
+    km = haversine_km(
+        locations[origin_idx].lat, locations[origin_idx].lng,
+        locations[dest_idx].lat, locations[dest_idx].lng,
+    )
+    dist_mat[origin_idx, dest_idx] = km * 1000
+    time_mat[origin_idx, dest_idx] = haversine_time_seconds(
+        locations[origin_idx].lat, locations[origin_idx].lng,
+        locations[dest_idx].lat, locations[dest_idx].lng,
+    )
+
+
+def _google_point(location: Location) -> str:
+    """Google expects latitude,longitude."""
+    return f"{location.lat:.7f},{location.lng:.7f}"
+
+
+def _fill_google_block(
+    locations: list[Location],
+    time_mat: np.ndarray,
+    dist_mat: np.ndarray,
+    origin_indexes: list[int],
+    dest_indexes: list[int],
+) -> bool:
+    """Fill one origins-by-destinations block. Returns False when the request itself fails."""
+    params = {
+        "origins": "|".join(_google_point(locations[idx]) for idx in origin_indexes),
+        "destinations": "|".join(_google_point(locations[idx]) for idx in dest_indexes),
+        "mode": "driving",
+        "key": GOOGLE_MAPS_API_KEY,
+    }
+    try:
+        response = requests.get(DISTANCE_MATRIX_URL, params=params, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+    except Exception as exc:
+        logger.warning("Google distance matrix request failed: %s", exc)
+        return False
+
+    status = str(data.get("status") or "")
+    if status != "OK":
+        logger.warning(
+            "Google distance matrix status=%s error=%s",
+            status,
+            data.get("error_message"),
+        )
+        return False
+
+    rows = data.get("rows") or []
+    for row_i, origin_idx in enumerate(origin_indexes):
+        elements = []
+        try:
+            elements = rows[row_i].get("elements") or []
+        except (IndexError, AttributeError):
+            elements = []
+        for col_i, dest_idx in enumerate(dest_indexes):
+            if origin_idx == dest_idx:
+                time_mat[origin_idx, dest_idx] = 0
+                dist_mat[origin_idx, dest_idx] = 0.0
+                continue
+            element = elements[col_i] if col_i < len(elements) else {}
+            if not isinstance(element, dict) or element.get("status") != "OK":
+                _fill_cell_haversine(locations, time_mat, dist_mat, origin_idx, dest_idx)
+                continue
+            try:
+                duration = element["duration"]["value"]
+                distance = element["distance"]["value"]
+            except (KeyError, TypeError):
+                _fill_cell_haversine(locations, time_mat, dist_mat, origin_idx, dest_idx)
+                continue
+            time_mat[origin_idx, dest_idx] = int(round(float(duration)))
+            dist_mat[origin_idx, dest_idx] = float(distance)
+    return True
 
 
 def fetch_distance_matrix_api(
@@ -87,73 +158,31 @@ def fetch_distance_matrix_api(
     departure_date: str,
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """
-    Call Google Distance Matrix API in 10x10 batches.
+    Call Google Distance Matrix in 10x10 blocks.
     Returns (time_matrix_seconds, distance_matrix_meters) or None on failure.
+    departure_date is logged only. A past date is not sent to Google.
     """
     n = len(locations)
     time_mat = np.zeros((n, n), dtype=np.int64)
     dist_mat = np.zeros((n, n), dtype=np.float64)
-    dep_ts = _unix_timestamp_9am_ist(departure_date)
+    if n <= 1:
+        return (time_mat, dist_mat)
 
+    logger.info(
+        "Google distance matrix: locations=%d departure_date=%s",
+        n,
+        departure_date,
+    )
     for o_start in range(0, n, MAX_ORIGINS_PER_REQUEST):
         o_end = min(o_start + MAX_ORIGINS_PER_REQUEST, n)
-        origins = "|".join(locations[i].to_api_string() for i in range(o_start, o_end))
+        origin_indexes = list(range(o_start, o_end))
         for d_start in range(0, n, MAX_DESTINATIONS_PER_REQUEST):
             d_end = min(d_start + MAX_DESTINATIONS_PER_REQUEST, n)
-            destinations = "|".join(
-                locations[j].to_api_string() for j in range(d_start, d_end)
-            )
-            params = {
-                "origins": origins,
-                "destinations": destinations,
-                "mode": "driving",
-                "departure_time": dep_ts,
-                "traffic_model": "best_guess",
-                "key": GOOGLE_MAPS_API_KEY,
-            }
-            try:
-                r = requests.get(DISTANCE_MATRIX_URL, params=params, timeout=10)
-                r.raise_for_status()
-                data = r.json()
-            except Exception as e:
-                logger.warning("Google Distance Matrix request failed: %s", e)
+            dest_indexes = list(range(d_start, d_end))
+            if not _fill_google_block(
+                locations, time_mat, dist_mat, origin_indexes, dest_indexes
+            ):
                 return None
-            if data.get("status") != "OK":
-                logger.warning(
-                    "Google Distance Matrix status=%s error_message=%s",
-                    data.get("status"),
-                    data.get("error_message"),
-                )
-                return None
-            rows = data.get("rows", [])
-            for i, row in enumerate(rows):
-                if not isinstance(row, dict):
-                    continue
-                o_idx = o_start + i
-                for j, elem in enumerate(row.get("elements") or []):
-                    d_idx = d_start + j
-                    if not isinstance(elem, dict) or elem.get("status") != "OK":
-                        # Fallback for this cell
-                        km = haversine_km(
-                            locations[o_idx].lat, locations[o_idx].lng,
-                            locations[d_idx].lat, locations[d_idx].lng,
-                        )
-                        dist_mat[o_idx, d_idx] = km * 1000
-                        time_mat[o_idx, d_idx] = haversine_time_seconds(
-                            locations[o_idx].lat, locations[o_idx].lng,
-                            locations[d_idx].lat, locations[d_idx].lng,
-                        )
-                        continue
-                    # duration_in_traffic preferred; fallback to duration
-                    # Google may return null for these keys — never call .get on None
-                    dur = elem.get("duration_in_traffic") or elem.get("duration") or {}
-                    if not isinstance(dur, dict):
-                        dur = {}
-                    dist_elem = elem.get("distance") or {}
-                    if not isinstance(dist_elem, dict):
-                        dist_elem = {}
-                    time_mat[o_idx, d_idx] = int(dur.get("value") or 0)
-                    dist_mat[o_idx, d_idx] = float(dist_elem.get("value") or 0)
     return (time_mat, dist_mat)
 
 
@@ -163,7 +192,7 @@ def build_travel_matrix(
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build travel time (seconds) and distance (meters) matrices.
-    Uses Google API; on failure falls back to haversine silently.
+    Uses Google; on failure falls back to haversine.
     Returns (time_matrix_seconds, distance_matrix_meters).
     """
     logger.info(
